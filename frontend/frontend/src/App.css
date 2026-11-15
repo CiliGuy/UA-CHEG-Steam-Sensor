@@ -2,6 +2,128 @@
   min-height: 100vh;
 }
 
+.login-page {
+  min-height: 100vh;
+  display: grid;
+  place-items: center;
+  position: relative;
+  padding: 32px 20px 72px;
+  background:
+    radial-gradient(ellipse at 50% 25%, rgb(33 100 232 / 8%), transparent 48%),
+    #f5f7fb;
+}
+
+.login-card {
+  width: min(100%, 420px);
+  border: 1px solid #e1e6ef;
+  border-radius: 14px;
+  padding: 40px;
+  background: #fff;
+  box-shadow: 0 16px 48px rgb(22 36 66 / 9%);
+  text-align: center;
+}
+
+.login-mark {
+  width: 52px;
+  height: 52px;
+  display: grid;
+  place-items: center;
+  margin: 0 auto 25px;
+  border-radius: 14px;
+  color: #fff;
+  background: #2164e8;
+  font-size: 17px;
+  font-weight: 700;
+  letter-spacing: 1px;
+}
+
+.login-eyebrow {
+  margin: 0 0 8px;
+  color: #52627d;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 1.4px;
+}
+
+.login-card h1 {
+  margin: 0;
+  color: #17243b;
+  font-size: 24px;
+  letter-spacing: -0.5px;
+}
+
+.login-description {
+  margin: 12px 0 26px;
+  color: #627087;
+  font-size: 14px;
+  line-height: 1.55;
+}
+
+.university-login-button {
+  width: 100%;
+  min-height: 48px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  border: 1px solid #cbd4e1;
+  border-radius: 7px;
+  color: #25334a;
+  background: #fff;
+  font-size: 14px;
+  font-weight: 700;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+
+.university-login-button:hover {
+  border-color: #9eacc1;
+  background: #f8faff;
+}
+
+.university-login-icon {
+  color: #2164e8;
+  font-size: 18px;
+}
+
+.login-message {
+  margin: 14px 0 0;
+  border-radius: 6px;
+  padding: 10px 12px;
+  color: #684d0b;
+  background: #fff8df;
+  font-size: 12px;
+  line-height: 1.45;
+  text-align: left;
+}
+
+.login-access-note {
+  margin: 22px 0 0;
+  color: #748198;
+  font-size: 12px;
+}
+
+.dashboard-preview-link {
+  margin-top: 20px;
+  border: 0;
+  padding: 0;
+  color: #52627d;
+  background: transparent;
+  font-size: 11px;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.dashboard-preview-link:hover {
+  color: #2164e8;
+}
+
+.login-footer {
+  position: absolute;
+  bottom: 24px;
+  color: #8792a4;
+  font-size: 11px;
+}
+
 .app {
   min-height: 100vh;
   background: #fff;
@@ -402,6 +524,10 @@
 }
 
 @media (max-width: 560px) {
+  .login-card {
+    padding: 32px 24px;
+  }
+
   .app-header {
     padding: 0 16px;
   }

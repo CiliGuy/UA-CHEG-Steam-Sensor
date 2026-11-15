@@ -13,6 +13,12 @@ function formatDeviceTime(value) {
   return Number.isFinite(value) ? new Date(value * 1000).toLocaleTimeString() : '--'
 }
 
+function formatRecordedTime(value) {
+  const timestamp = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(value) ? value : `${value}Z`
+  const date = new Date(timestamp)
+  return Number.isNaN(date.getTime()) ? '--' : date.toLocaleTimeString()
+}
+
 async function readResponse(response) {
   let body
   try {
@@ -65,6 +71,8 @@ function Card({ title, status, statusTone = '', children, className = '' }) {
 }
 
 function App() {
+  const [dashboardPreview, setDashboardPreview] = useState(false)
+  const [loginMessage, setLoginMessage] = useState('')
   const [servoTarget, setServoTarget] = useState(90)
   const [note, setNote] = useState('')
   const [logs, setLogs] = useState([])
@@ -72,11 +80,14 @@ function App() {
   const [apiError, setApiError] = useState('')
   const [telemetryHistory, setTelemetryHistory] = useState([])
   const [commandMessage, setCommandMessage] = useState('')
+  const [commandPending, setCommandPending] = useState(false)
   const [emergencyMessage, setEmergencyMessage] = useState('')
   const [emergencyPending, setEmergencyPending] = useState(false)
   const [telemetry, setTelemetry] = useState(null)
 
   useEffect(() => {
+    if (!dashboardPreview) return undefined
+
     let active = true
     let timeoutId
     let controller
@@ -148,9 +159,45 @@ function App() {
       clearTimeout(timeoutId)
       controller?.abort()
     }
-  }, [])
+  }, [dashboardPreview])
+
+  if (!dashboardPreview) {
+    return (
+      <main className="login-page">
+        <section className="login-card" aria-labelledby="login-title">
+          <div className="login-mark" aria-hidden="true">SS</div>
+          <p className="login-eyebrow">UNIVERSITY ACCESS</p>
+          <h1 id="login-title">Chemical Steam Sensor</h1>
+          <p className="login-description">
+            Sign in with your university account to access the monitoring dashboard.
+          </p>
+          <button
+            className="university-login-button"
+            onClick={() => setLoginMessage('University single sign-on is not configured yet. Contact your project administrator.')}
+          >
+            <span className="university-login-icon" aria-hidden="true">↗</span>
+            Continue with University SSO
+          </button>
+          {loginMessage && <p className="login-message" role="status">{loginMessage}</p>}
+          <p className="login-access-note">
+            Access is limited to authorized university users.
+          </p>
+          {import.meta.env.DEV && (
+            <button
+              className="dashboard-preview-link"
+              onClick={() => setDashboardPreview(true)}
+            >
+              Open dashboard preview (development only)
+            </button>
+          )}
+        </section>
+        <footer className="login-footer">University account required</footer>
+      </main>
+    )
+  }
 
   const sendServoCommand = async () => {
+    setCommandPending(true)
     setCommandMessage('')
     try {
       const response = await fetch(servoCommandUrl, {
@@ -158,19 +205,18 @@ function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ angle: servoTarget }),
       })
-      const result = await response.json()
-      if (!response.ok) {
-        throw new Error(result.detail || `Request failed with status ${response.status}.`)
-      }
-      setCommandMessage(`Command sent for ${result.requested_angle}°; actuator position is not confirmed.`)
+      const result = await readResponse(response)
+      setCommandMessage(`Command sent for ${result.requested_angle}°; physical movement is not confirmed.`)
     } catch (error) {
       setCommandMessage(`Could not send servo command: ${error.message}`)
+    } finally {
+      setCommandPending(false)
     }
   }
 
   const sendEmergencyStop = async () => {
     const confirmed = window.confirm(
-      'The backend currently sends the servo to 0°, which is an unverified placeholder. Proceed only if 0° is confirmed safe for your hardware.',
+      'Send the actuator to 0° (closed position) to stop steam flow?',
     )
     if (!confirmed) return
 
@@ -178,12 +224,9 @@ function App() {
     setEmergencyMessage('')
     try {
       const response = await fetch(`${apiUrl}/api/actuator/emergency-stop`, { method: 'POST' })
-      const result = await response.json()
-      if (!response.ok) {
-        throw new Error(result.detail || `Request failed with status ${response.status}.`)
-      }
+      const result = await readResponse(response)
       setEmergencyMessage(
-        `Emergency-stop command sent (${result.actuator_forced_angle}°); actuator position is not confirmed.`,
+        `Closed-position command sent (${result.actuator_forced_angle}°); physical movement is not confirmed.`,
       )
     } catch (error) {
       setEmergencyMessage(`Could not send emergency-stop command: ${error.message}`)
@@ -214,7 +257,7 @@ function App() {
           <div className="status-list">
             <StatusLine icon="▣">Device: {telemetry ? 'Telemetry available' : 'Waiting for telemetry'}</StatusLine>
             <StatusLine icon="◷">
-              Last update: {telemetry ? new Date(telemetry.timestamp).toLocaleTimeString() : 'Waiting for telemetry'}
+              Last update: {telemetry ? formatRecordedTime(telemetry.timestamp) : 'Waiting for telemetry'}
             </StatusLine>
             <StatusLine icon="◷">
               Device time: {telemetry ? formatDeviceTime(telemetry.time) : 'Waiting for telemetry'}
@@ -285,9 +328,9 @@ function App() {
           <button
             className="primary-button command-button"
             onClick={sendServoCommand}
-            disabled={apiStatus !== 'connected'}
+            disabled={apiStatus !== 'connected' || commandPending}
           >
-            SEND SERVO COMMAND
+            {commandPending ? 'SENDING...' : 'SEND SERVO COMMAND'}
           </button>
           {commandMessage && (
             <p className="command-message" role="status">
@@ -311,7 +354,7 @@ function App() {
                 <tbody>
                   {[...telemetryHistory].reverse().map((reading) => (
                     <tr key={reading.id}>
-                      <td>{new Date(reading.timestamp).toLocaleTimeString()}</td>
+                      <td>{formatRecordedTime(reading.timestamp)}</td>
                       <td>{formatReading(reading.temperature, 2)}</td>
                       <td>{formatReading(reading.pressure, 2)}</td>
                       <td>{formatDeviceTime(reading.time)}</td>
@@ -327,10 +370,7 @@ function App() {
 
         <section className="emergency-card emergency-dashboard-card" aria-labelledby="emergency-title">
           <h2 id="emergency-title">Emergency Control</h2>
-          <p>
-            The backend currently uses 0° as an unverified placeholder. Confirm this angle is safe
-            for your hardware before sending.
-          </p>
+          <p>Send the actuator to 0° (closed position) to stop steam flow.</p>
           <button
             className="emergency-button"
             onClick={sendEmergencyStop}
