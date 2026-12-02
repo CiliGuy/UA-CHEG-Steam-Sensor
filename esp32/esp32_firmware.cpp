@@ -34,7 +34,8 @@ WiFiClient netClient;
 PubSubClient mqtt(netClient);
 
 char clientId[32];      // board mac address id
-char statusTopic[64];   // topic the website can watch to see if the board is online
+// Topics are fixed (one reactor) and must match backend/.env in UA-CHEG-Steam-Sensor-frontend
+const char* statusTopic = "esp32/status";   // retained online/offline, backend doesn't read it yet
 
 unsigned long lastMqttAttempt = 0;           // last attempted connection in milliseconds
 const unsigned long MQTT_RETRY_MS = 5000;    // how long to wait between connection attempts
@@ -49,9 +50,12 @@ const int STM_RX_PIN = 44;      // RXD0 on the ESP32, receives sensor data (STM3
 const int STM_TX_PIN = 43;      // TXD0 on the ESP32, sends valve commands (STM32 PC7), change if wired elsewhere
 #endif
 
-char dataTopic[64];             // topic the sensor readings are published to
-char cmdPosTopic[64];           // topic the dashboard publishes the valve position target (0-100) to
-char cmdEstopTopic[64];         // topic the dashboard publishes the emergency stop to ("1" = stop, "0" = release)
+const char* dataTopic = "esp32/telemetry";       // backend subscribes here (needs time, temperature, pressure)
+const char* cmdPosTopic = "esp32/cmd/servo";     // backend publishes the valve angle here, integer 0-180
+const char* cmdEstopTopic = "esp32/cmd/estop";   // optional latching stop ("1" = stop, "0" = release), backend doesn't use it yet
+
+const float MAX_ANGLE = 180.0f;                  // dashboard command range, mapped to 0-100 % valve position
+const unsigned long TELEMETRY_MS = 1000;         // publish rate to the backend (it stores every message)
 
 // valve control (replaces the MATLAB control loop)
 float targetPct = 0;                         // last valve position target from the dashboard, 0-100 %
@@ -60,7 +64,9 @@ bool estop = false;                          // emergency stop, latched until re
 unsigned long lastCmdMs = 0;                 // when the last valid target arrived
 unsigned long lastValveSendMs = 0;           // when we last sent a valve packet to the STM32
 const unsigned long VALVE_SEND_MS = 100;     // resend interval, must stay well under the STM32's 500 ms timeout
-const unsigned long CMD_STALE_MS = 3000;     // target expires if the dashboard goes quiet, STM32 then closes the valve
+const unsigned long CMD_STALE_MS = 0;        // 0 = hold the last target until replaced. The backend only sends one message per click,
+                                             // so an expiry here would close the valve seconds after every command.
+                                             // Once the backend repeats commands, set this to e.g. 5000 so a dead backend fails safe.
 
 // setup form page
 const char setupPage[] PROGMEM = R"rawliteral(
@@ -164,15 +170,25 @@ void publishSensorData(const uint8_t* p) {
 
   if (!mqtt.connected()) return;   // nothing to send to yet, drop this reading
 
+  // the STM32 sends twice a second, the backend only needs one reading per second
+  static unsigned long lastPublishMs = 0;
+  if (lastPublishMs != 0 && millis() - lastPublishMs < TELEMETRY_MS) return;
+  lastPublishMs = millis();
+
+  // seconds since 1970 once the clock has synced over the internet, otherwise seconds since boot
+  time_t nowSec = time(nullptr);
+  unsigned long timeSec = (nowSec > 1700000000) ? (unsigned long)nowSec : millis() / 1000;
+
   char target[12];                 // target is null when no valve command is active
   if (haveTarget) snprintf(target, sizeof(target), "%.1f", targetPct);
   else            strlcpy(target, "null", sizeof(target));
 
-  char payload[256];
+  // time, temperature (inner) and pressure are what the backend requires, the rest is extra
+  char payload[300];
   snprintf(payload, sizeof(payload),
-    "{\"inner_temp\":%.2f,\"outer_temp\":%.2f,\"pressure\":%.2f,\"condensate\":%.3f,"
+    "{\"time\":%lu,\"temperature\":%.2f,\"pressure\":%.2f,\"outer_temp\":%.2f,\"condensate\":%.3f,"
     "\"feedback\":%.2f,\"feedback_pct\":%.1f,\"target_pct\":%s,\"estop\":%s}",
-    innerTemp, outerTemp, pressure, condensate, feedback, feedbackPct, target,
+    timeSec, innerTemp, pressure, outerTemp, condensate, feedback, feedbackPct, target,
     estop ? "true" : "false");
   mqtt.publish(dataTopic, payload);
 }
@@ -259,13 +275,14 @@ void onMqttMessage(char* topic, byte* payload, unsigned int length) {
     char* end;
     float value = strtof(msg, &end);
     while (*end == ' ') end++;
-    if (end == msg || *end != '\0' || isnan(value) || value < 0 || value > 100) {
+    if (end == msg || *end != '\0' || isnan(value) || value < 0 || value > MAX_ANGLE) {
       Serial.print("Ignored bad valve target: ");
       Serial.println(msg);
       return;
     }
 
-    targetPct = value;
+    targetPct = value * 100.0f / MAX_ANGLE;      // 0-180 from the dashboard -> 0-100 % open
+    Serial.printf("Valve command %s -> %.1f %%\n", msg, targetPct);
     haveTarget = true;
     lastCmdMs = millis();
   }
@@ -281,7 +298,7 @@ void updateValve() {
     return;
   }
 
-  if (haveTarget && (!mqtt.connected() || millis() - lastCmdMs >= CMD_STALE_MS)) {
+  if (haveTarget && (!mqtt.connected() || (CMD_STALE_MS > 0 && millis() - lastCmdMs >= CMD_STALE_MS))) {
     haveTarget = false;                          // lost the dashboard, let the STM32 fail safe
     Serial.println("Valve target expired, STM32 will close the valve");
   }
@@ -390,6 +407,7 @@ void setup() {
   Serial.print("Connecting to WiFi");
   
   Serial.println(" (not waiting, loop() keeps retrying)");
+  configTime(0, 0, "pool.ntp.org");   // sets the clock once Wi-Fi is up, used for the telemetry time field
   lastWifiAttempt = millis();
   
   // register which function handles which URL, then start the server
@@ -400,11 +418,7 @@ void setup() {
   // use mac address to build client id
   uint64_t mac = ESP.getEfuseMac();
   snprintf(clientId, sizeof(clientId), "reactor-%04X%08X", (uint16_t)(mac >> 32), (uint32_t)mac);
-  snprintf(statusTopic, sizeof(statusTopic), "reactor/%s/status", clientId);
   Serial.print("MQTT client ID: "); Serial.println(clientId);
-  snprintf(dataTopic, sizeof(dataTopic), "reactor/%s/data", clientId);
-  snprintf(cmdPosTopic, sizeof(cmdPosTopic), "reactor/%s/cmd/position", clientId);
-  snprintf(cmdEstopTopic, sizeof(cmdEstopTopic), "reactor/%s/cmd/estop", clientId);
 
   mqtt.setCallback(onMqttMessage);
   mqtt.setBufferSize(512);         // default 256 is tight for the data message
