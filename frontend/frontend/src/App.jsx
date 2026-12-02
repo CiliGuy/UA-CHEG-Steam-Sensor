@@ -71,8 +71,6 @@ function Card({ title, status, statusTone = '', children, className = '' }) {
 }
 
 function App() {
-  const [dashboardPreview, setDashboardPreview] = useState(false)
-  const [loginMessage, setLoginMessage] = useState('')
   const [servoTarget, setServoTarget] = useState(90)
   const [note, setNote] = useState('')
   const [logs, setLogs] = useState([])
@@ -86,8 +84,6 @@ function App() {
   const [telemetry, setTelemetry] = useState(null)
 
   useEffect(() => {
-    if (!dashboardPreview) return undefined
-
     let active = true
     let timeoutId
     let controller
@@ -159,42 +155,7 @@ function App() {
       clearTimeout(timeoutId)
       controller?.abort()
     }
-  }, [dashboardPreview])
-
-  if (!dashboardPreview) {
-    return (
-      <main className="login-page">
-        <section className="login-card" aria-labelledby="login-title">
-          <div className="login-mark" aria-hidden="true">SS</div>
-          <p className="login-eyebrow">UNIVERSITY ACCESS</p>
-          <h1 id="login-title">Chemical Steam Sensor</h1>
-          <p className="login-description">
-            Sign in with your university account to access the monitoring dashboard.
-          </p>
-          <button
-            className="university-login-button"
-            onClick={() => setLoginMessage('University single sign-on is not configured yet. Contact your project administrator.')}
-          >
-            <span className="university-login-icon" aria-hidden="true">↗</span>
-            Continue with University SSO
-          </button>
-          {loginMessage && <p className="login-message" role="status">{loginMessage}</p>}
-          <p className="login-access-note">
-            Access is limited to authorized university users.
-          </p>
-          {import.meta.env.DEV && (
-            <button
-              className="dashboard-preview-link"
-              onClick={() => setDashboardPreview(true)}
-            >
-              Open dashboard preview (development only)
-            </button>
-          )}
-        </section>
-        <footer className="login-footer">University account required</footer>
-      </main>
-    )
-  }
+  }, [])
 
   const sendServoCommand = async () => {
     setCommandPending(true)
