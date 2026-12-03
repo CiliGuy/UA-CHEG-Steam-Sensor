@@ -284,6 +284,109 @@
   font-size: 18px;
 }
 
+.actuator-control button:disabled {
+  cursor: not-allowed;
+  opacity: 0.4;
+}
+
+.pid-control-section {
+  display: grid;
+  gap: 9px;
+  border-bottom: 1px solid #eee;
+  padding: 10px 0;
+}
+
+.pid-mode-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.control-label,
+.setpoint-form label {
+  color: #333;
+  font-size: 9px;
+  font-weight: 700;
+}
+
+.pid-mode-description {
+  margin: 4px 0 0;
+  color: #777;
+  font-size: 8px;
+  line-height: 1.4;
+}
+
+.mode-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 0;
+  border-radius: 20px;
+  padding: 5px 9px 5px 6px;
+  color: #fff;
+  background: #555;
+  font-size: 8px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.mode-switch.is-auto {
+  background: #176b3a;
+}
+
+.mode-switch-indicator {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #fff;
+}
+
+.mode-switch:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.setpoint-form {
+  display: grid;
+  gap: 5px;
+}
+
+.setpoint-input-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.setpoint-input-row input {
+  width: 100%;
+  min-width: 0;
+  height: 27px;
+  border: 1px solid #d8dce2;
+  border-radius: 4px;
+  padding: 4px 6px;
+  color: #222;
+  background: #fff;
+  font-size: 10px;
+}
+
+.setpoint-button {
+  min-height: 27px;
+  white-space: nowrap;
+}
+
+.setpoint-button:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.pid-warning {
+  margin: 0;
+  color: #9a3412;
+  font-size: 8px;
+  line-height: 1.4;
+}
+
 .actuator-reading {
   display: grid;
   justify-items: center;
@@ -306,6 +409,10 @@
   height: 4px;
   display: block;
   accent-color: #202020;
+}
+
+.actuator-card input[type='range']:disabled {
+  opacity: 0.45;
 }
 
 .command-button {
@@ -384,6 +491,26 @@
 }
 
 .emergency-button:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.emergency-release-button {
+  width: 100%;
+  min-height: 38px;
+  border: 1px solid #a34a00;
+  border-radius: 5px;
+  color: #7a3700;
+  background: #fff7ed;
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.emergency-release-button:hover:not(:disabled) {
+  background: #ffedd5;
+}
+
+.emergency-release-button:disabled {
   cursor: not-allowed;
   opacity: 0.55;
 }

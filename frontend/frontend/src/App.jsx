@@ -4,6 +4,9 @@ const apiUrl = (import.meta.env.VITE_API_URL?.trim() || 'http://localhost:8000')
 const telemetryUrl = `${apiUrl}/api/telemetry/latest`
 const telemetryHistoryUrl = `${apiUrl}/api/telemetry/history?limit=10`
 const servoCommandUrl = `${apiUrl}/api/actuator/servo`
+const emergencyStopReleaseUrl = `${apiUrl}/api/actuator/emergency-stop/release`
+const pidStatusUrl = `${apiUrl}/api/pid/status`
+const pidConfigUrl = `${apiUrl}/api/pid/config`
 
 function formatReading(value, digits = 1) {
   return typeof value === 'number' ? value.toFixed(digits) : '--'
@@ -44,6 +47,18 @@ function isTelemetryReading(reading) {
   )
 }
 
+function isPidStatus(status) {
+  return (
+    status
+    && (status.mode === 'AUTO' || status.mode === 'MANUAL')
+    && typeof status.enabled === 'boolean'
+    && typeof status.estop_active === 'boolean'
+    && Number.isFinite(status.setpoint)
+    && Number.isFinite(status.max_safe_temp)
+    && Number.isFinite(status.last_output_angle)
+  )
+}
+
 function StatusLine({ icon, children }) {
   return (
     <div className="status-line">
@@ -77,6 +92,10 @@ function App() {
   const [apiStatus, setApiStatus] = useState('connecting')
   const [apiError, setApiError] = useState('')
   const [telemetryHistory, setTelemetryHistory] = useState([])
+  const [pidStatus, setPidStatus] = useState(null)
+  const [setpointDraft, setSetpointDraft] = useState('')
+  const [pidPending, setPidPending] = useState(false)
+  const [pidMessage, setPidMessage] = useState('')
   const [commandMessage, setCommandMessage] = useState('')
   const [commandPending, setCommandPending] = useState(false)
   const [emergencyMessage, setEmergencyMessage] = useState('')
@@ -91,12 +110,13 @@ function App() {
     const refreshDashboard = async () => {
       controller = new AbortController()
       const options = { signal: controller.signal }
-      const [healthResult, latestResult, historyResult] = await Promise.allSettled([
+      const [healthResult, latestResult, historyResult, pidResult] = await Promise.allSettled([
         fetch(apiUrl, options).then(readResponse),
         fetch(telemetryUrl, options).then(async (response) => (
           response.status === 404 ? null : readResponse(response)
         )),
         fetch(telemetryHistoryUrl, options).then(readResponse),
+        fetch(pidStatusUrl, options).then(readResponse),
       ])
 
       if (active) {
@@ -143,6 +163,17 @@ function App() {
           )
         }
 
+        if (pidResult.status === 'fulfilled' && isPidStatus(pidResult.value)) {
+          setPidStatus(pidResult.value)
+        } else {
+          setPidStatus(null)
+          errors.push(
+            pidResult.status === 'rejected'
+              ? `PID status request failed: ${pidResult.reason.message}`
+              : 'PID status response has an unexpected format.',
+          )
+        }
+
         setApiError(errors.join(' '))
       }
 
@@ -156,6 +187,47 @@ function App() {
       controller?.abort()
     }
   }, [])
+
+  const updatePidConfig = async (configuration) => {
+    setPidPending(true)
+    setPidMessage('')
+    try {
+      const response = await fetch(pidConfigUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(configuration),
+      })
+      const result = await readResponse(response)
+      if (!isPidStatus(result)) {
+        throw new Error('PID configuration response has an unexpected format.')
+      }
+
+      setPidStatus(result)
+      if (configuration.setpoint !== undefined) {
+        setSetpointDraft('')
+        setPidMessage(`Target temperature set to ${result.setpoint.toFixed(1)}°C.`)
+      } else {
+        setPidMessage(`Control mode set to ${result.mode}.`)
+      }
+    } catch (error) {
+      setPidMessage(`Could not update PID settings: ${error.message}`)
+    } finally {
+      setPidPending(false)
+    }
+  }
+
+  const applySetpoint = async (event) => {
+    event.preventDefault()
+    if (setpointDraft === '') return
+
+    const setpoint = Number(setpointDraft)
+    if (!Number.isFinite(setpoint) || setpoint < 0 || setpoint > 140) {
+      setPidMessage('Target temperature must be between 0°C and 140°C.')
+      return
+    }
+
+    await updatePidConfig({ setpoint })
+  }
 
   const sendServoCommand = async () => {
     setCommandPending(true)
@@ -177,7 +249,7 @@ function App() {
 
   const sendEmergencyStop = async () => {
     const confirmed = window.confirm(
-      'Send the actuator to 0° (closed position) to stop steam flow?',
+      'Send a 0° target and latch the emergency stop? Physical valve closure is not confirmed.',
     )
     if (!confirmed) return
 
@@ -186,11 +258,53 @@ function App() {
     try {
       const response = await fetch(`${apiUrl}/api/actuator/emergency-stop`, { method: 'POST' })
       const result = await readResponse(response)
+      setPidStatus((currentStatus) => (
+        currentStatus
+          ? {
+              ...currentStatus,
+              mode: 'MANUAL',
+              enabled: false,
+              estop_active: true,
+              safety_trip_reason: 'Emergency stop activated from dashboard.',
+              last_output_angle: 0,
+            }
+          : currentStatus
+      ))
       setEmergencyMessage(
-        `Closed-position command sent (${result.actuator_forced_angle}°); physical movement is not confirmed.`,
+        `Emergency-stop command sent (${result.actuator_forced_angle}° target); physical valve closure is not confirmed.`,
       )
     } catch (error) {
       setEmergencyMessage(`Could not send emergency-stop command: ${error.message}`)
+    } finally {
+      setEmergencyPending(false)
+    }
+  }
+
+  const releaseEmergencyStop = async () => {
+    const confirmed = window.confirm(
+      'Release the emergency-stop latch? The controller will remain in MANUAL mode.',
+    )
+    if (!confirmed) return
+
+    setEmergencyPending(true)
+    setEmergencyMessage('')
+    try {
+      const response = await fetch(emergencyStopReleaseUrl, { method: 'POST' })
+      await readResponse(response)
+      setPidStatus((currentStatus) => (
+        currentStatus
+          ? {
+              ...currentStatus,
+              mode: 'MANUAL',
+              enabled: false,
+              estop_active: false,
+              safety_trip_reason: null,
+            }
+          : currentStatus
+      ))
+      setEmergencyMessage('Emergency-stop latch released. Control remains in MANUAL mode.')
+    } catch (error) {
+      setEmergencyMessage(`Could not release emergency stop: ${error.message}`)
     } finally {
       setEmergencyPending(false)
     }
@@ -202,6 +316,13 @@ function App() {
     setLogs((currentLogs) => [...currentLogs, trimmedNote])
     setNote('')
   }
+
+  const manualControlDisabled = (
+    apiStatus !== 'connected'
+    || commandPending
+    || pidStatus?.mode !== 'MANUAL'
+    || pidStatus?.estop_active
+  )
 
   return (
     <div className="app">
@@ -269,14 +390,97 @@ function App() {
           {apiError && <p className="connection-error" role="alert">{apiError}</p>}
         </Card>
 
-        <Card title="Servo Command Target" className="actuator-card">
+        <Card title="Actuator and PID Control" className="actuator-card">
+          <div className="pid-control-section">
+            <div className="pid-mode-row">
+              <div>
+                <span className="control-label">Control mode</span>
+                <p className="pid-mode-description">
+                  {pidStatus ? `Current mode: ${pidStatus.mode}` : 'Loading PID status...'}
+                </p>
+              </div>
+              <button
+                type="button"
+                className={`mode-switch${pidStatus?.enabled ? ' is-auto' : ''}`}
+                role="switch"
+                aria-label="Automatic PID control"
+                aria-checked={Boolean(pidStatus?.enabled)}
+                onClick={() => updatePidConfig({ enabled: !pidStatus.enabled })}
+                disabled={
+                  !pidStatus
+                  || apiStatus !== 'connected'
+                  || pidPending
+                  || pidStatus.estop_active
+                }
+              >
+                <span className="mode-switch-indicator" aria-hidden="true" />
+                <span>{pidStatus?.enabled ? 'AUTO' : 'MANUAL'}</span>
+              </button>
+            </div>
+
+            {pidStatus?.estop_active && (
+              <p className="pid-warning" role="status">
+                Emergency stop is latched. Release it before enabling AUTO.
+              </p>
+            )}
+            {pidStatus?.safety_trip_reason && (
+              <p className="pid-warning" role="alert">{pidStatus.safety_trip_reason}</p>
+            )}
+
+            <form className="setpoint-form" onSubmit={applySetpoint}>
+              <label htmlFor="pid-setpoint">Target temperature (°C)</label>
+              <div className="setpoint-input-row">
+                <input
+                  id="pid-setpoint"
+                  type="number"
+                  min="0"
+                  max="140"
+                  step="0.1"
+                  value={setpointDraft === '' ? (pidStatus?.setpoint ?? '') : setpointDraft}
+                  onChange={(event) => setSetpointDraft(event.target.value)}
+                  disabled={!pidStatus || apiStatus !== 'connected' || pidPending}
+                />
+                <button
+                  type="submit"
+                  className="small-button setpoint-button"
+                  disabled={
+                    !pidStatus
+                    || apiStatus !== 'connected'
+                    || pidPending
+                    || setpointDraft === ''
+                  }
+                >
+                  APPLY
+                </button>
+              </div>
+              {pidStatus && (
+                <p className="pid-mode-description">
+                  Over-temperature cutoff: {pidStatus.max_safe_temp}°C
+                </p>
+              )}
+            </form>
+            {pidMessage && <p className="command-message" role="status">{pidMessage}</p>}
+          </div>
+
           <div className="actuator-control">
-            <button aria-label="Decrease servo target" onClick={() => setServoTarget((value) => Math.max(0, value - 5))}>◀</button>
+            <button
+              aria-label="Decrease servo target"
+              onClick={() => setServoTarget((value) => Math.max(0, value - 5))}
+              disabled={manualControlDisabled}
+            >
+              ◀
+            </button>
             <div className="actuator-reading">
               <strong>{servoTarget}°</strong>
               <span>RANGE: 0–180°</span>
             </div>
-            <button aria-label="Increase servo target" onClick={() => setServoTarget((value) => Math.min(180, value + 5))}>▶</button>
+            <button
+              aria-label="Increase servo target"
+              onClick={() => setServoTarget((value) => Math.min(180, value + 5))}
+              disabled={manualControlDisabled}
+            >
+              ▶
+            </button>
           </div>
           <input
             type="range"
@@ -285,14 +489,18 @@ function App() {
             value={servoTarget}
             onChange={(event) => setServoTarget(Number(event.target.value))}
             aria-label="Servo command target"
+            disabled={manualControlDisabled}
           />
           <button
             className="primary-button command-button"
             onClick={sendServoCommand}
-            disabled={apiStatus !== 'connected' || commandPending}
+            disabled={manualControlDisabled}
           >
             {commandPending ? 'SENDING...' : 'SEND SERVO COMMAND'}
           </button>
+          {pidStatus?.mode === 'AUTO' && (
+            <p className="command-message">Switch to MANUAL to use the servo target control.</p>
+          )}
           {commandMessage && (
             <p className="command-message" role="status">
               {commandMessage}
@@ -331,14 +539,29 @@ function App() {
 
         <section className="emergency-card emergency-dashboard-card" aria-labelledby="emergency-title">
           <h2 id="emergency-title">Emergency Control</h2>
-          <p>Send the actuator to 0° (closed position) to stop steam flow.</p>
-          <button
-            className="emergency-button"
-            onClick={sendEmergencyStop}
-            disabled={apiStatus !== 'connected' || emergencyPending}
-          >
-            {emergencyPending ? 'SENDING...' : 'EMERGENCY STOP'}
-          </button>
+          {pidStatus?.estop_active ? (
+            <>
+              <p>Emergency stop is latched. Releasing it leaves control in MANUAL mode.</p>
+              <button
+                className="emergency-release-button"
+                onClick={releaseEmergencyStop}
+                disabled={apiStatus !== 'connected' || emergencyPending}
+              >
+                {emergencyPending ? 'SENDING...' : 'RELEASE E-STOP'}
+              </button>
+            </>
+          ) : (
+            <>
+              <p>Send a 0° target and latch the emergency stop. Physical valve closure is not confirmed.</p>
+              <button
+                className="emergency-button"
+                onClick={sendEmergencyStop}
+                disabled={apiStatus !== 'connected' || emergencyPending}
+              >
+                {emergencyPending ? 'SENDING...' : 'EMERGENCY STOP'}
+              </button>
+            </>
+          )}
           {emergencyMessage && (
             <p className="command-message" role="status">
               {emergencyMessage}
