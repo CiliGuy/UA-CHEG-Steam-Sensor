@@ -17,7 +17,7 @@
     [ "pot1:SIG", "esp:4", "green", [ "v0" ] ],
     [ "servo1:V+", "esp:5V", "red", [ "h0" ] ],
     [ "servo1:GND", "esp:GND.1", "black", [ "h0" ] ],
-    [ "servo1:PWM", "esp:18", "blue", [ "v0" ] ],
+    [ "servo1:PWM", "esp:15", "blue", [ "v0" ] ],
     [ "led1:C", "esp:GND.2", "black", [ "v0" ] ],
     [ "led1:A", "r1:1", "green", [ "v0" ] ],
     [ "r1:2", "esp:10", "green", [ "v0" ] ]
