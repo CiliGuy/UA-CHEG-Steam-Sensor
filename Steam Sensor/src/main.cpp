@@ -1,64 +1,18 @@
 #include <Arduino.h>
 #include <WiFi.h>
+#include <WebServer.h>
 #include <PubSubClient.h>
 #include <math.h>
+#include <time.h>
 
-// Storage & Demo Replay Configuration
-// ==========================================
-// 1 = Read .csv files from ESP32-S3 LittleFS (upload via `pio run -t uploadfs`)
-// 0 = Read embedded CSV data from include/csv_runs.h (best for Wokwi simulation)
-#define USE_LITTLEFS 0
-
-#if USE_LITTLEFS
-  #include <LittleFS.h>
-#else
-  #include "csv_runs.h"
-#endif
-
-// Default run to replay at startup (0..3)
-constexpr int DEFAULT_RUN_INDEX = 0;
-
-// 1 = Advance through CSV using the file's Time (min) column * REPLAY_SPEED_MULTIPLIER
-// 0 = Publish strictly one CSV row per TELEMETRY_PUBLISH_INTERVAL_MS
-#define REPLAY_USE_CSV_TIMESTAMPS 1
-
-// 60.0f = 1 simulated minute per 1 real second (~80s for an 80-min reactor run)
-// 1.0f  = true real-time playback
-constexpr float REPLAY_SPEED_MULTIPLIER = 60.0f;
-
-// Publish cadence to HiveMQ (keep >= 250 ms for public broker stability)
-constexpr unsigned long TELEMETRY_PUBLISH_INTERVAL_MS = 1000;
-
-// STM32 requires a command packet at least every 500 ms or it triggers failsafe close (2.0V)
-constexpr unsigned long STM32_TX_INTERVAL_MS = 50;
-
-// End-of-run behavior (set both false to stop after one complete individual run)
-constexpr bool LOOP_CURRENT_RUN   = false;
-constexpr bool AUTO_ADVANCE_RUNS  = false;
-
-// Simulation engineering ranges mapped to 12-bit ADC (0-4095)
-constexpr float TEMP_MIN_C     = 0.0f;
-constexpr float TEMP_MAX_C     = 200.0f;
-constexpr float PRESS_MIN_PSIG = 0.0f;
-constexpr float PRESS_MAX_PSIG = 350.0f;
-
-// Board Mode & Pinout 
-// 0 = Wokwi / CSV Simulation Mode (emulates telemetry from CSV rows)
-// 1 = Physical ESP32-S3 Hardware Mode (communicates with STM32F446RE over UART6)
-#define HARDWARE_MODE 0
-
+// Board Pinout
 namespace BoardPins {
   // --- UART Link to STM32 USART6 (PC6 = STM32 TX, PC7 = STM32 RX) ---
   constexpr uint8_t STM32_UART_RX_PIN = 18;  // Connect to STM32 PC6 (USART6_TX)
   constexpr uint8_t STM32_UART_TX_PIN = 17;  // Connect to STM32 PC7 (USART6_RX)
-
-  // --- Optional Local Servo Output (Simulation / Bench Test) ---
-  constexpr uint8_t SERVO_PIN         = 15;
-  constexpr int     SERVO_CHANNEL     = 0;
 }
 
-
-// MATLAB Calibration & Actuator Constants 
+// Calibration based on Matlab (reactor_control.m)
 constexpr float ADC_ZERO_STEP        = 496.0f;   // Step at 0 C / 0 psig
 constexpr float ADC_FULL_STEP        = 2482.0f;  // Step at 150 C / 200 psig
 constexpr float CAL_TEMP_MAX_C       = 150.0f;
@@ -75,670 +29,393 @@ constexpr float FB_MAX_STEPS         = 3317.0f;  // Raw step at 8.8V
 constexpr int   DAC_STEP_CLOSED      = 1242;
 constexpr int   DAC_STEP_OPEN        = 783;
 
-// Wi-Fi & HiveMQ Broker Configuration
-const char* WIFI_SSID       = "Wokwi-GUEST";
-const char* WIFI_PASS       = "";
-const char* MQTT_SERVER     = "broker.hivemq.com";
-const int   MQTT_PORT       = 1883;
+// Wifi/Access point credentials
+const char* ap_ssid       = "ESP32-Access-Point";
+const char* ap_password   = "123456789";
 
-const char* TOPIC_TELEMETRY = "esp32/telemetry";
-const char* TOPIC_COMMAND   = "esp32/cmd/servo";     // Manual valve % (0-100), AUTO, or ESTOP
-const char* TOPIC_RUN_CMD   = "esp32/cmd/run";       // Sim: 0-3, NEXT, RESTART, PAUSE, RESUME
-const char* TOPIC_SETPOINT  = "esp32/cmd/setpoint";  // Target inner reactor temp (C)
+// Placeholder Login info (Potentially for UARK network)
+const char* wifi_ssid     = "PLACEHOLDER";
+const char* wifi_password = "123456789";
 
-WiFiClient     espClient;
-PubSubClient   mqttClient(espClient);
+// MQTT Configuration & Topics
+WebServer server(80);
+
+char mqtt_host[64] = "";
+char mqtt_user[64] = "";
+char mqtt_pass[64] = "";
+int  mqtt_port     = 1883;
+bool brokerInfoReceived = false;
+
+WiFiClient     netClient;
+PubSubClient   mqtt(netClient);
 HardwareSerial stm32Serial(1);
 
-// Controller State (Manual + Cascaded PID from reactor_control.m)
-int   currentServoAngle = 0;      // 0-180 deg (or 0-100% mapped valve opening)
-float manualValvePct    = 0.0f;   // 0.0 - 100.0%
-bool  manualOverride    = true;   // Start in safe manual mode (0% = 2.0V closed)
-bool  emergencyStop     = false;
+char clientId[32];
 
-// Cascaded PID parameters (Outer loop: Temp -> Target Pos; Inner loop: Pos -> Voltage)
-float tempSetpointC     = 25.0f;
-float Kp1 = 1.0f, Ki1 = 0.1f, Kd1 = 0.01f;  // Inner position loop
-float Kp2 = 1.0f, Ki2 = 0.1f, Kd2 = 0.01f;  // Outer temperature loop
-float errorSumTemp = 0.0f, lastErrorTemp = 0.0f;
-float errorSumPos  = 0.0f, lastErrorPos  = 0.0f;
+const char* statusTopic   = "esp32/status";
+const char* dataTopic     = "esp32/telemetry";
+const char* cmdPosTopic   = "esp32/cmd/servo";   // Dashboard valve angle: 0-180
+const char* cmdEstopTopic = "esp32/cmd/estop";   // Latching stop: "1" = stop, "0" = release
 
-// Latest live hardware measurements from STM32
-struct Stm32Telemetry {
-  uint16_t rawInnerTemp = 496;
-  uint16_t rawOuterTemp = 496;
-  uint16_t rawPressure  = 496;
-  uint16_t rawCond      = 950;
-  uint16_t rawFeedback  = 0;
+// Timing & Valve Control State
+constexpr float         MAX_ANGLE       = 180.0f;
+constexpr unsigned long TELEMETRY_MS    = 1000;   // Publish telemetry at 1 Hz
+constexpr unsigned long VALVE_SEND_MS   = 100;    // Keep well below STM32's 500 ms failsafe timeout
+constexpr unsigned long CMD_STALE_MS    = 0;      // 0 = hold last target until replaced
+constexpr unsigned long MQTT_RETRY_MS   = 5000;
+constexpr unsigned long WIFI_RETRY_MS   = 15000;
 
-  float innerTempC   = 0.0f;
-  float outerTempC   = 0.0f;
-  float pressurePsig = 0.0f;
-  float condensateL  = 0.0f;
-  float feedbackV    = 2.0f;
-  float feedbackPct  = 0.0f;
-  unsigned long lastRxMillis = 0;
-} hwData;
+float targetPct            = 0.0f;
+bool  haveTarget           = false;
+bool  estop                = false;
 
-// CSV (Simulation Mode)
-struct RunInfo {
-  const char* name;
-  const char* path;
-};
+unsigned long lastCmdMs       = 0;
+unsigned long lastValveSendMs = 0;
+unsigned long lastMqttAttempt = 0;
+unsigned long lastWifiAttempt = 0;
 
-constexpr int NUM_RUNS = 4;
-const RunInfo RUNS[NUM_RUNS] = {
-  { "Tues-2pm.csv",     "/Tues-2pm.csv"     },
-  { "Tues-930am.csv",   "/Tues-930am.csv"   },
-  { "Tues-10_28.csv",   "/Tues-10_28.csv"   },
-  { "11.4Gr1Tues.csv",  "/11.4Gr1Tues.csv"  }
-};
+// Web Setup Portal HTML
+const char setupPage[] PROGMEM = R"rawliteral(
+<!DOCTYPE html><html>
+<head><meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<style>
+  html { font-family: Helvetica; text-align: center; }
+  form { display: inline-block; text-align: left; }
+  label { display: block; margin-top: 12px; }
+  input { width: 250px; padding: 6px; font-size: 16px; }
+  .button { background-color: #4CAF50; border: none; color: white; padding: 12px 30px;
+            font-size: 20px; margin-top: 20px; cursor: pointer; width: auto; }
+</style></head>
+<body>
+  <h1>MQTT Broker Setup</h1>
+  <form action="/save" method="POST">
+    <label>Broker host</label>
+    <input type="text" name="host" placeholder="e.g. broker.example.com" required>
 
-struct CsvRow {
-  float time_min;
-  float treal;
-  float press;
-  float tref;
-  float power;
-  float tc2;
-  int   stage;
-};
+    <label>Port</label>
+    <input type="number" name="port" value="1883" min="1" max="65535" required>
 
-struct CsvLineReader {
-#if USE_LITTLEFS
-  File file;
-  bool open(int runIndex) {
-    close();
-    file = LittleFS.open(RUNS[runIndex].path, "r");
-    return (bool)file;
-  }
-  void close() {
-    if (file) file.close();
-  }
-  bool readLine(String& out) {
-    if (!file || !file.available()) return false;
-    out = file.readStringUntil('\n');
-    out.trim();
-    return true;
-  }
-#else
-  const char* cursor = nullptr;
-  bool open(int runIndex) {
-    if (runIndex < 0 || runIndex >= NUM_RUNS) return false;
-    cursor = EMBEDDED_CSV_DATA[runIndex];
-    return cursor != nullptr;
-  }
-  void close() { cursor = nullptr; }
-  bool readLine(String& out) {
-    if (!cursor || *cursor == '\0') return false;
-    out = "";
-    while (*cursor != '\0' && *cursor != '\n') {
-      if (*cursor != '\r') out += *cursor;
-      cursor++;
-    }
-    if (*cursor == '\n') cursor++;
-    out.trim();
-    return true;
-  }
-#endif
-};
+    <label>Username</label>
+    <input type="text" name="user">
 
-CsvLineReader csvReader;
+    <label>Password</label>
+    <input type="password" name="pass">
 
-int           activeRunIndex  = DEFAULT_RUN_INDEX;
-String        activeRunId     = "UNKNOWN";
-CsvRow        currentRow      = {};
-CsvRow        nextRow         = {};
-bool          hasCurrentRow   = false;
-bool          hasNextRow      = false;
-bool          runStarted      = false;
-bool          runPaused       = false;
-bool          runFinished     = false;
-float         runFirstCsvMin  = 0.0f;
-unsigned long runStartMillis  = 0;
-unsigned long pausedAtMillis  = 0;
+    <br><input type="submit" class="button" value="Connect">
+  </form>
+</body></html>
+)rawliteral";
 
-// ==========================================
-// Helper & Calibration Functions
-// ==========================================
-int mapFloatToAdc12(float value, float minVal, float maxVal) {
-  float clamped = constrain(value, minVal, maxVal);
-  float normalized = (clamped - minVal) / (maxVal - minVal);
-  return (int)roundf(normalized * 4095.0f);
-}
-
-void moveServo(int angle) {
-  currentServoAngle = constrain(angle, 0, 180);
-  int duty = map(currentServoAngle, 0, 180, 1638, 7864);
-  ledcWrite(BoardPins::SERVO_CHANNEL, duty);
-}
-
-// Convert voltage (2.0V - 10.0V) to inverted STM32 DAC code (1242 - 783)
-uint16_t voltageToStm32DacStep(float volts) {
-  float v = constrain(volts, 2.0f, 10.0f);
-  int rawStep = (int)roundf(783.0f + (v - 2.0f) * (459.0f / 8.0f));
-  int inverted = (1242 - rawStep) + 783;
-  return (uint16_t)constrain(inverted, DAC_STEP_OPEN, DAC_STEP_CLOSED);
+// Convert 0-100% valve target to inverted STM32 DAC step (1242 closed -> 783 open)
+uint16_t pctToValveStep(float pct) {
+  pct = constrain(pct, 0.0f, 100.0f);
+  float volts = 2.0f + (pct / 100.0f) * (FB_MAX_VOLTS - 2.0f);
+  int step = (int)lroundf(783.0f + (volts - 2.0f) * (459.0f / 8.0f));
+  step = (1242 - step) + 783;
+  return (uint16_t)constrain(step, DAC_STEP_OPEN, DAC_STEP_CLOSED);
 }
 
 // Send 6-byte valve packet: [0xAA, 0x55, 0x02, DAC_hi, DAC_lo, CK]
-void sendValveCommandToStm32(float targetVolts) {
-  uint16_t targetStep = voltageToStm32DacStep(targetVolts);
-  uint8_t hi = (uint8_t)(targetStep >> 8);
-  uint8_t lo = (uint8_t)(targetStep & 0xFF);
-  uint8_t ck = (uint8_t)((hi + lo) & 0xFF);
-
-  uint8_t packet[6] = { 0xAA, 0x55, 0x02, hi, lo, ck };
+void sendValveStep(uint16_t step) {
+  uint8_t hi = (uint8_t)(step >> 8);
+  uint8_t lo = (uint8_t)(step & 0xFF);
+  uint8_t packet[6] = { 0xAA, 0x55, 0x02, hi, lo, (uint8_t)(hi + lo) };
   stm32Serial.write(packet, sizeof(packet));
 }
 
-// Parse 14-byte STM32 sensor packets: [0xAA, 0x55, 0x0A, 10 payload bytes, CK]
-void pollStm32Uart() {
-  enum RxState { WAIT_H1, WAIT_H2, WAIT_LEN, READ_PAYLOAD, READ_CK };
-  static RxState state = WAIT_H1;
-  static uint8_t payload[10];
-  static uint8_t idx = 0;
+// Convert raw STM32 payload to engineering units and publish JSON telemetry
+void publishSensorData(const uint8_t* p) {
+  uint16_t rawInner      = ((uint16_t)p[0] << 8) | p[1];
+  uint16_t rawOuter      = ((uint16_t)p[2] << 8) | p[3];
+  uint16_t rawPressure   = ((uint16_t)p[4] << 8) | p[5];
+  uint16_t rawCondensate = ((uint16_t)p[6] << 8) | p[7];
+  uint16_t rawFeedback   = ((uint16_t)p[8] << 8) | p[9];
 
-  while (stm32Serial.available() > 0) {
-    uint8_t b = (uint8_t)stm32Serial.read();
+  float innerTemp  = (rawInner - ADC_ZERO_STEP) * (CAL_TEMP_MAX_C / (ADC_FULL_STEP - ADC_ZERO_STEP));
+  float outerTemp  = (rawOuter - ADC_ZERO_STEP) * (CAL_TEMP_MAX_C / (ADC_FULL_STEP - ADC_ZERO_STEP));
+  float pressure   = max(0.0f, (rawPressure - ADC_ZERO_STEP) * (CAL_PRESS_MAX_PSIG / (ADC_FULL_STEP - ADC_ZERO_STEP)));
+  float condensate = max(0.0f, ((rawCondensate - COND_EMPTY_STEPS) / COND_STEPS_PER_GAL) * GAL_TO_LITERS);
+  float feedback   = rawFeedback * (FB_MAX_VOLTS / FB_MAX_STEPS);
 
-    switch (state) {
-      case WAIT_H1:
-        if (b == 0xAA) state = WAIT_H2;
-        break;
-      case WAIT_H2:
-        state = (b == 0x55) ? WAIT_LEN : WAIT_H1;
-        break;
-      case WAIT_LEN:
-        if (b == 0x0A) {
-          idx = 0;
-          state = READ_PAYLOAD;
-        } else {
-          state = WAIT_H1;
-        }
-        break;
-      case READ_PAYLOAD:
-        payload[idx++] = b;
-        if (idx >= 10) state = READ_CK;
-        break;
-      case READ_CK: {
-        uint8_t calcCk = 0;
-        for (int i = 0; i < 10; i++) calcCk += payload[i];
+  float feedbackPct = constrain((feedback - 2.0f) * (100.0f / (FB_MAX_VOLTS - 2.0f)), 0.0f, 100.0f);
 
-        if (calcCk == b) {
-          hwData.rawInnerTemp = ((uint16_t)payload[0] << 8) | payload[1];
-          hwData.rawOuterTemp = ((uint16_t)payload[2] << 8) | payload[3];
-          hwData.rawPressure  = ((uint16_t)payload[4] << 8) | payload[5];
-          hwData.rawCond      = ((uint16_t)payload[6] << 8) | payload[7];
-          hwData.rawFeedback  = ((uint16_t)payload[8] << 8) | payload[9];
+  if (!mqtt.connected()) return;
 
-          hwData.innerTempC   = (hwData.rawInnerTemp - ADC_ZERO_STEP) * (CAL_TEMP_MAX_C / (ADC_FULL_STEP - ADC_ZERO_STEP));
-          hwData.outerTempC   = (hwData.rawOuterTemp - ADC_ZERO_STEP) * (CAL_TEMP_MAX_C / (ADC_FULL_STEP - ADC_ZERO_STEP));
-          hwData.pressurePsig = max(0.0f, (hwData.rawPressure - ADC_ZERO_STEP) * (CAL_PRESS_MAX_PSIG / (ADC_FULL_STEP - ADC_ZERO_STEP)));
+  static unsigned long lastPublishMs = 0;
+  if (lastPublishMs != 0 && millis() - lastPublishMs < TELEMETRY_MS) return;
+  lastPublishMs = millis();
 
-          float volGal        = (hwData.rawCond - COND_EMPTY_STEPS) / COND_STEPS_PER_GAL;
-          hwData.condensateL  = max(0.0f, volGal * GAL_TO_LITERS);
+  time_t nowSec = time(nullptr);
+  unsigned long timeSec = (nowSec > 1700000000) ? (unsigned long)nowSec : millis() / 1000;
 
-          hwData.feedbackV    = hwData.rawFeedback * (FB_MAX_VOLTS / FB_MAX_STEPS);
-          hwData.feedbackPct  = constrain((hwData.feedbackV - 2.0f) * (100.0f / (FB_MAX_VOLTS - 2.0f)), 0.0f, 100.0f);
-          hwData.lastRxMillis = millis();
-        }
-        state = WAIT_H1;
-        break;
-      }
-    }
-  }
-}
+  char target[12];
+  if (haveTarget) snprintf(target, sizeof(target), "%.1f", targetPct);
+  else            strlcpy(target, "null", sizeof(target));
 
-// Compute actuator command voltage using E-Stop, Manual, or Cascaded PID
-float computeControlVoltage(float innerTempC, float feedbackSteps, float dtSec) {
-  if (emergencyStop) {
-    errorSumTemp = 0.0f;
-    errorSumPos  = 0.0f;
-    return 2.0f;  // Closed failsafe
-  }
-
-  if (manualOverride) {
-    // Map 0-100% slider to 2.0V - 8.8V (matching reactor_control.m manual mode)
-    return 2.0f + (constrain(manualValvePct, 0.0f, 100.0f) / 100.0f) * (FB_MAX_VOLTS - 2.0f);
-  }
-
-  // Outer PID loop: Inner Reactor Temp -> Target Actuator Position (steps 819..3064)
-  float errTemp = tempSetpointC - innerTempC;
-  errorSumTemp += errTemp * dtSec;
-  float dTemp = (errTemp - lastErrorTemp) / dtSec;
-  lastErrorTemp = errTemp;
-  float targetPos = constrain((Kp2 * errTemp) + (Ki2 * errorSumTemp) + (Kd2 * dTemp), 819.0f, 3064.0f);
-
-  // Inner PID loop: Target Position -> Voltage Adjustment
-  float errPos = targetPos - feedbackSteps;
-  errorSumPos += errPos * dtSec;
-  float dPos = (errPos - lastErrorPos) / dtSec;
-  lastErrorPos = errPos;
-  float voltAdj = (Kp1 * errPos) + (Ki1 * errorSumPos) + (Kd1 * dPos);
-
-  float volts = 2.0f + voltAdj;
-  if (isnan(volts) || isinf(volts)) return 2.0f;
-  return constrain(volts, 2.0f, 10.0f);
-}
-
-void printHeader(int runIndex, const char* fileName, const char* runId) {
-  const char* displayId = (runId && strlen(runId) > 0) ? runId : "(none)";
-  Serial.printf("[RUN %d] File: %s | ID: %s\r\n", runIndex, fileName, displayId);
-  Serial.println("===========================================================");
-  Serial.println("Time  \t\t| Sgt \t| Srv \t|  T_real    T_ref    TC2    \t| PRES \t\t| FLOW \t| POW ");
-  Serial.println("===========================================================");
-}
-
-void printTelemetryRow(unsigned long timeSec, float csvMin, int stage, int servoDeg,
-                       float tReal, float tRef, float tc2,
-                       float pressPsig, float flowLpm, float powerW) {
-  unsigned long mins = timeSec / 60;
-  unsigned long secs = timeSec % 60;
-
-  Serial.printf("%02lu:%02lu (%5.2fm)\t| %3d\t| %3d°\t| %6.2fC %6.2fC %6.2fC\t| %6.1f psig\t| %5.2f | %6.2f W\r\n",
-                mins, secs, csvMin, stage, servoDeg, tReal, tRef, tc2, pressPsig, flowLpm, powerW);
-}
-
-bool readNextDataRow(CsvRow& row) {
-  String line;
-  while (csvReader.readLine(line)) {
-    if (line.length() == 0) continue;
-    int parsed = sscanf(
-      line.c_str(), "%f,%f,%f,%f,%f,%f,%d",
-      &row.time_min, &row.treal, &row.press,
-      &row.tref, &row.power, &row.tc2, &row.stage
-    );
-    if (parsed == 7) {
-      return true;
-    }
-  }
-  return false;
-}
-
-void publishRunEvent(const char* eventName) {
-  if (!mqttClient.connected()) return;
-  char msg[192];
+  char payload[320];
   snprintf(
-    msg, sizeof(msg),
-    "{\"event\":\"%s\",\"run_index\":%d,\"run_id\":\"%s\",\"file\":\"%s\"}",
-    eventName, activeRunIndex, activeRunId.c_str(), RUNS[activeRunIndex].name
+    payload, sizeof(payload),
+    "{\"time\":%lu,\"temperature\":%.2f,\"pressure\":%.2f,\"outer_temp\":%.2f,\"condensate\":%.3f,"
+    "\"feedback\":%.2f,\"feedback_pct\":%.1f,\"target_pct\":%s,\"estop\":%s}",
+    timeSec, innerTemp, pressure, outerTemp, condensate, feedback, feedbackPct, target,
+    estop ? "true" : "false"
   );
-  mqttClient.publish(TOPIC_TELEMETRY, msg);
-  Serial.printf("\r\n[EVENT] %s | Run %d (%s)\r\n", eventName, activeRunIndex, RUNS[activeRunIndex].name);
+  mqtt.publish(dataTopic, payload);
 }
 
-bool startRun(int runIndex) {
-  if (runIndex < 0 || runIndex >= NUM_RUNS) {
-    Serial.println("Invalid run index.");
-    return false;
+// Parse 14-byte STM32 sensor packets: [0xAA, 0x55, 0x0A, 10 data bytes, CK]
+void readStm32() {
+  static uint8_t state = 0;
+  static uint8_t payload[10];
+  static uint8_t index = 0;
+  static uint8_t sum = 0;
+
+  while (stm32Serial.available()) {
+    uint8_t b = (uint8_t)stm32Serial.read();
+    switch (state) {
+      case 0:
+        if (b == 0xAA) state = 1;
+        break;
+      case 1:
+        state = (b == 0x55) ? 2 : 0;
+        break;
+      case 2:
+        index = 0;
+        sum = 0;
+        state = (b == sizeof(payload)) ? 3 : 0;
+        break;
+      case 3:
+        payload[index++] = b;
+        sum += b;
+        if (index >= sizeof(payload)) state = 4;
+        break;
+      case 4:
+        if (b == sum) publishSensorData(payload);
+        state = 0;
+        break;
+    }
   }
-
-  activeRunIndex = runIndex;
-  runFinished    = false;
-  runPaused      = false;
-  runStarted     = false;
-  hasCurrentRow  = false;
-  hasNextRow     = false;
-
-  if (!csvReader.open(activeRunIndex)) {
-    Serial.print("ERROR: Could not open ");
-    Serial.println(RUNS[activeRunIndex].path);
-    runFinished = true;
-    return false;
-  }
-
-  String line;
-  if (csvReader.readLine(line)) activeRunId = line;
-  csvReader.readLine(line);
-  csvReader.readLine(line);
-
-  hasCurrentRow = readNextDataRow(currentRow);
-  hasNextRow    = hasCurrentRow ? readNextDataRow(nextRow) : false;
-
-  if (!hasCurrentRow) {
-    Serial.println("ERROR: No valid CSV rows found.");
-    runFinished = true;
-    return false;
-  }
-
-  runFirstCsvMin = currentRow.time_min;
-  runStartMillis = millis();
-  runStarted     = true;
-
-  publishRunEvent("run_started");
-  printHeader(activeRunIndex, RUNS[activeRunIndex].name, activeRunId.c_str());
-  return true;
 }
 
-void handleRunCommand(String cmd) {
-  cmd.trim();
-  cmd.toUpperCase();
-  if (cmd.length() == 0) return;
-
-  if (cmd == "ESTOP") {
-    emergencyStop = true;
-    manualOverride = true;
-    manualValvePct = 0.0f;
-    Serial.println("!!! EMERGENCY STOP TRIGGERED !!!");
-    return;
-  } else if (cmd == "CLEAR_ESTOP") {
-    emergencyStop = false;
-    Serial.println("Emergency stop cleared.");
-    return;
+// MQTT & Valve Command Handling
+const char* mqttStateText(int state) {
+  switch (state) {
+    case -4: return "Timed out waiting for the broker";
+    case -3: return "Connection lost";
+    case -2: return "Could not reach the broker (check host and port)";
+    case -1: return "Disconnected";
+    case  0: return "Connected";
+    case  1: return "Broker doesn't support this MQTT version";
+    case  2: return "Broker rejected the client ID";
+    case  3: return "Broker unavailable";
+    case  4: return "Wrong username or password";
+    case  5: return "Not authorized";
+    default: return "Unknown error";
   }
-
-#if !HARDWARE_MODE
-  if (cmd == "PAUSE") {
-    if (!runPaused) {
-      runPaused = true;
-      pausedAtMillis = millis();
-      publishRunEvent("run_paused");
-    }
-  } else if (cmd == "RESUME") {
-    if (runPaused) {
-      runStartMillis += (millis() - pausedAtMillis);
-      runPaused = false;
-      publishRunEvent("run_resumed");
-    }
-  } else if (cmd == "RESTART") {
-    startRun(activeRunIndex);
-  } else if (cmd == "NEXT") {
-    startRun((activeRunIndex + 1) % NUM_RUNS);
-  } else if (cmd.length() == 1 && isDigit(cmd[0])) {
-    int idx = cmd.toInt();
-    if (idx >= 0 && idx < NUM_RUNS) {
-      startRun(idx);
-    }
-  }
-#endif
 }
 
-// ==========================================
-// Wi-Fi & MQTT
-// ==========================================
-void setupWiFi() {
-  Serial.print("Connecting to Wi-Fi...");
-  WiFi.begin(WIFI_SSID, WIFI_PASS);
+bool connectToBroker() {
+  mqtt.setServer(mqtt_host, mqtt_port);
 
-  int attempts = 0;
-  while (WiFi.status() != WL_CONNECTED && attempts < 20) {
-    delay(500);
-    Serial.print(".");
-    attempts++;
-  }
+  const char* user = (strlen(mqtt_user) > 0) ? mqtt_user : nullptr;
+  const char* pass = (strlen(mqtt_pass) > 0) ? mqtt_pass : nullptr;
 
-  if (WiFi.status() == WL_CONNECTED) {
-    Serial.print("\r\nConnected to Wi-Fi! IP: ");
-    Serial.println(WiFi.localIP());
+  Serial.print("Connecting to MQTT broker at ");
+  Serial.print(mqtt_host);
+  Serial.print(":");
+  Serial.println(mqtt_port);
+
+  bool ok = mqtt.connect(clientId, user, pass, statusTopic, 1, true, "offline");
+  if (ok) {
+    Serial.println("MQTT connected!");
+    mqtt.publish(statusTopic, "online", true);
+    mqtt.subscribe(cmdPosTopic);
+    mqtt.subscribe(cmdEstopTopic);
   } else {
-    Serial.println("\r\nWi-Fi connection failed, continuing anyway...");
+    Serial.print("MQTT failed: ");
+    Serial.println(mqttStateText(mqtt.state()));
+  }
+  return ok;
+}
+
+void onMqttMessage(char* topic, byte* payload, unsigned int length) {
+  char msg[16];
+  if (length == 0 || length >= sizeof(msg)) return;
+  memcpy(msg, payload, length);
+  msg[length] = '\0';
+
+  if (strcmp(topic, cmdEstopTopic) == 0) {
+    if (strcmp(msg, "1") == 0) {
+      estop = true;
+      haveTarget = false;
+      Serial.println("EMERGENCY STOP engaged");
+    } else if (strcmp(msg, "0") == 0) {
+      estop = false;
+      haveTarget = false;
+      Serial.println("Emergency stop released");
+    }
+  } else if (strcmp(topic, cmdPosTopic) == 0) {
+    if (estop) return;
+
+    char* end;
+    float value = strtof(msg, &end);
+    while (*end == ' ') end++;
+    if (end == msg || *end != '\0' || isnan(value) || value < 0.0f || value > MAX_ANGLE) {
+      Serial.print("Ignored bad valve target: ");
+      Serial.println(msg);
+      return;
+    }
+
+    targetPct = (value * 100.0f) / MAX_ANGLE;
+    Serial.printf("Valve command %s -> %.1f %%\n", msg, targetPct);
+    haveTarget = true;
+    lastCmdMs = millis();
   }
 }
 
-void mqttCallback(char* topic, byte* payload, unsigned int length) {
-  String message;
-  message.reserve(length);
-  for (unsigned int i = 0; i < length; i++) {
-    message += (char)payload[i];
-  }
-  message.trim();
+void updateValve() {
+  if (millis() - lastValveSendMs < VALVE_SEND_MS) return;
+  lastValveSendMs = millis();
 
-  Serial.print("MQTT [");
-  Serial.print(topic);
-  Serial.print("]: ");
-  Serial.println(message);
-
-  if (strcmp(topic, TOPIC_RUN_CMD) == 0) {
-    handleRunCommand(message);
+  if (estop) {
+    sendValveStep(pctToValveStep(0.0f));
     return;
   }
 
-  if (strcmp(topic, TOPIC_SETPOINT) == 0) {
-    tempSetpointC = message.toFloat();
-    errorSumTemp = 0.0f;
-    errorSumPos  = 0.0f;
-    Serial.printf("Updated Target Temp Setpoint: %.2f C\r\n", tempSetpointC);
+  if (haveTarget && (!mqtt.connected() || (CMD_STALE_MS > 0 && millis() - lastCmdMs >= CMD_STALE_MS))) {
+    haveTarget = false;
+    Serial.println("Valve target expired, STM32 will close the valve");
+  }
+
+  if (haveTarget) {
+    sendValveStep(pctToValveStep(targetPct));
+  }
+}
+
+// Web Server Handlers
+void handleStatus() {
+  const char* message;
+  if (!brokerInfoReceived)     message = "No broker info entered yet";
+  else if (mqtt.connected())   message = "Connected to the broker";
+  else if (mqtt.state() == -1) message = "Connecting...";
+  else                         message = mqttStateText(mqtt.state());
+
+  char page[700];
+  snprintf(
+    page, sizeof(page),
+    "<!DOCTYPE html><html><head><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+    "<meta http-equiv=\"refresh\" content=\"3\"></head>"
+    "<body style=\"font-family: Helvetica; text-align: center;\">"
+    "<h1>Broker Status</h1><p>Broker: %s:%d</p><h2>%s</h2>"
+    "<p><a href=\"/\">Change broker settings</a></p>"
+    "</body></html>",
+    mqtt_host, mqtt_port, message
+  );
+
+  server.send(200, "text/html", page);
+}
+
+void handleRoot() {
+  server.send(200, "text/html", setupPage);
+}
+
+void handleSave() {
+  if (!server.hasArg("host") || server.arg("host").length() == 0) {
+    server.send(400, "text/html", "<h1>Broker host is required</h1><a href=\"/\">Back</a>");
     return;
   }
 
-  if (strcmp(topic, TOPIC_COMMAND) == 0) {
-    if (message.equalsIgnoreCase("ESTOP")) {
-      handleRunCommand("ESTOP");
-      return;
-    }
-    if (message.equalsIgnoreCase("AUTO")) {
-      if (!emergencyStop) {
-        manualOverride = false;
-        errorSumTemp = 0.0f;
-        errorSumPos  = 0.0f;
-        Serial.println("Valve switched to automatic PID control.");
-      }
-      return;
-    }
-    int requestedAngle = message.toInt();
-    if (requestedAngle >= 0 && requestedAngle <= 180) {
-      manualOverride = true;
-      manualValvePct = constrain((requestedAngle / 180.0f) * 100.0f, 0.0f, 100.0f);
-      moveServo(requestedAngle);
-    }
+  int port = server.arg("port").toInt();
+  if (port < 1 || port > 65535) {
+    server.send(400, "text/html", "<h1>Invalid port</h1><a href=\"/\">Back</a>");
+    return;
   }
+
+  if (server.arg("host").length() >= sizeof(mqtt_host) ||
+      server.arg("user").length() >= sizeof(mqtt_user) ||
+      server.arg("pass").length() >= sizeof(mqtt_pass)) {
+    server.send(400, "text/html", "<h1>A field is too long (max 63 characters)</h1><a href=\"/\">Back</a>");
+    return;
+  }
+
+  strlcpy(mqtt_host, server.arg("host").c_str(), sizeof(mqtt_host));
+  mqtt_port = port;
+  strlcpy(mqtt_user, server.arg("user").c_str(), sizeof(mqtt_user));
+  strlcpy(mqtt_pass, server.arg("pass").c_str(), sizeof(mqtt_pass));
+  brokerInfoReceived = true;
+
+  Serial.println("Broker info received:");
+  Serial.print("  Host: "); Serial.println(mqtt_host);
+  Serial.print("  Port: "); Serial.println(mqtt_port);
+  Serial.print("  User: "); Serial.println(mqtt_user);
+
+  if (mqtt.connected()) {
+    mqtt.disconnect();
+  }
+  lastMqttAttempt = 0;
+
+  server.sendHeader("Location", "/status");
+  server.send(303);
 }
 
-void reconnectMQTT() {
-  static unsigned long lastAttempt = 0;
-  if (!mqttClient.connected() && millis() - lastAttempt > 3000) {
-    lastAttempt = millis();
-    Serial.print("Connecting to HiveMQ Broker... ");
-
-    String clientId = "ESP32S3-Reactor-";
-    clientId += String(random(0xffff), HEX);
-
-    if (mqttClient.connect(clientId.c_str())) {
-      Serial.println("CONNECTED!");
-      mqttClient.subscribe(TOPIC_COMMAND);
-      mqttClient.subscribe(TOPIC_RUN_CMD);
-      mqttClient.subscribe(TOPIC_SETPOINT);
-      mqttClient.publish(TOPIC_TELEMETRY, "{\"status\":\"online\"}");
-
-      if (!runStarted) {
-#if HARDWARE_MODE
-        runStarted = true;
-        runStartMillis = millis();
-        activeRunId = "STM32_LIVE";
-        printHeader(0, "UART6_LIVE", activeRunId.c_str());
-#else
-        startRun(activeRunIndex);
-#endif
-      }
-    } else {
-      Serial.print("Failed, rc=");
-      Serial.println(mqttClient.state());
-    }
-  }
+void handleNotFound() {
+  server.send(404, "text/plain", "Not found");
 }
 
-// ==========================================
-// Main & Loop
-// ==========================================
+// Setup & Loop
 void setup() {
   Serial.begin(115200);
-  Serial.setTimeout(5);
 
-  // STM32 USART6 uses 115200 baud, 8 data bits + Even parity (STM32 WORDLENGTH_9B + PARITY_EVEN)
+  // 115200 baud, 8 data bits + Even parity matches STM32 USART6 (WORDLENGTH_9B + PARITY_EVEN)
+  stm32Serial.setRxBufferSize(1024);
   stm32Serial.begin(115200, SERIAL_8E1, BoardPins::STM32_UART_RX_PIN, BoardPins::STM32_UART_TX_PIN);
 
-  ledcSetup(BoardPins::SERVO_CHANNEL, 50, 16);
-  ledcAttachPin(BoardPins::SERVO_PIN, BoardPins::SERVO_CHANNEL);
-  moveServo(0);
+  WiFi.mode(WIFI_AP_STA);
 
-#if USE_LITTLEFS && !HARDWARE_MODE
-  if (!LittleFS.begin(true)) {
-    Serial.println("FATAL: LittleFS mount failed!");
-  } else {
-    Serial.println("LittleFS mounted.");
-  }
-#endif
+  Serial.print("Setting AP (Access Point)... ");
+  WiFi.softAP(ap_ssid, ap_password);
+  Serial.print("AP IP address: ");
+  Serial.println(WiFi.softAPIP());
 
-  setupWiFi();
-  mqttClient.setServer(MQTT_SERVER, MQTT_PORT);
-  mqttClient.setBufferSize(512);
-  mqttClient.setCallback(mqttCallback);
+  WiFi.begin(wifi_ssid, wifi_password);
+  Serial.println("Connecting to Wi-Fi (retrying in background)...");
+  configTime(0, 0, "pool.ntp.org");
+  lastWifiAttempt = millis();
 
-#if HARDWARE_MODE
-  runStarted = true;
-  runStartMillis = millis();
-  activeRunId = "STM32_LIVE";
-  printHeader(0, "UART6_LIVE", activeRunId.c_str());
-#else
-  Serial.println("CSV demo replay ready. Commands via Serial or esp32/cmd/run: 0-3, NEXT, RESTART, PAUSE, RESUME, ESTOP");
-#endif
+  uint64_t mac = ESP.getEfuseMac();
+  snprintf(clientId, sizeof(clientId), "reactor-%04X%08X", (uint16_t)(mac >> 32), (uint32_t)mac);
+  Serial.print("MQTT client ID: ");
+  Serial.println(clientId);
+
+  mqtt.setCallback(onMqttMessage);
+  mqtt.setBufferSize(512);
+
+  server.on("/", HTTP_GET, handleRoot);
+  server.on("/save", HTTP_POST, handleSave);
+  server.on("/status", HTTP_GET, handleStatus);
+  server.onNotFound(handleNotFound);
+  server.begin();
 }
 
 void loop() {
-  if (!mqttClient.connected()) {
-    reconnectMQTT();
-  }
-  mqttClient.loop();
+  server.handleClient();
 
-  if (Serial.available() > 0) {
-    String serialCmd = Serial.readStringUntil('\n');
-    handleRunCommand(serialCmd);
-  }
+  readStm32();
+  updateValve();
 
-#if HARDWARE_MODE
-  // 1. Always read incoming sensor frames from STM32
-  pollStm32Uart();
-
-  // 2. Send valve command every 50 ms so STM32 does not trigger its 500 ms failsafe
-  static unsigned long lastStm32Tx = 0;
-  unsigned long now = millis();
-  if (now - lastStm32Tx >= STM32_TX_INTERVAL_MS) {
-    float dtSec = (now - lastStm32Tx) / 1000.0f;
-    lastStm32Tx = now;
-
-    float cmdVolts = computeControlVoltage(hwData.innerTempC, (float)hwData.rawFeedback, dtSec);
-    sendValveCommandToStm32(cmdVolts);
-
-    int equivDeg = (int)roundf(((cmdVolts - 2.0f) / 8.0f) * 180.0f);
-    moveServo(equivDeg);
+  if (WiFi.status() != WL_CONNECTED && millis() - lastWifiAttempt >= WIFI_RETRY_MS) {
+    lastWifiAttempt = millis();
+    Serial.println("Wi-Fi not connected, retrying...");
+    WiFi.begin(wifi_ssid, wifi_password);
   }
 
-  // 3. Publish telemetry to MQTT & Serial Monitor at TELEMETRY_PUBLISH_INTERVAL_MS
-  static unsigned long lastPub = 0;
-  if (now - lastPub >= TELEMETRY_PUBLISH_INTERVAL_MS) {
-    lastPub = now;
-    unsigned long elapsedSec = (now - runStartMillis) / 1000UL;
-    float elapsedMin = (now - runStartMillis) / 60000.0f;
-
-    char payload[384];
-    snprintf(
-      payload, sizeof(payload),
-      "{\"run_id\":\"%s\",\"file\":\"%s\",\"time_sec\":%lu,\"csv_time_min\":%.3f,"
-      "\"j1_temp\":%u,\"j2_temp\":%u,\"j3_temp\":%u,\"j4_temp\":%u,\"j5_press\":%u,"
-      "\"j6_flow_lpm\":%.2f,\"treal_c\":%.3f,\"tref_c\":%.3f,\"tc2_c\":%.3f,"
-      "\"press_psig\":%.3f,\"power_w\":%.3f,\"stage\":%d,\"servo_deg\":%d}",
-      activeRunId.c_str(), "STM32_UART6", elapsedSec, elapsedMin,
-      hwData.rawInnerTemp, hwData.rawOuterTemp, hwData.rawOuterTemp, hwData.rawOuterTemp, hwData.rawPressure,
-      hwData.condensateL, hwData.innerTempC, hwData.outerTempC, hwData.outerTempC,
-      hwData.pressurePsig, 0.0f, manualOverride ? 0 : 1, currentServoAngle
-    );
-
-    if (mqttClient.connected()) {
-      mqttClient.publish(TOPIC_TELEMETRY, payload);
-    }
-
-    printTelemetryRow(
-      elapsedSec, elapsedMin, manualOverride ? 0 : 1, currentServoAngle,
-      hwData.innerTempC, hwData.outerTempC, hwData.outerTempC,
-      hwData.pressurePsig, hwData.condensateL, 0.0f
-    );
-  }
-
-#else
-  if (!runStarted || runPaused || runFinished || !hasCurrentRow) {
-    delay(20);
-    return;
-  }
-
-  static unsigned long lastPub = 0;
-  unsigned long now = millis();
-
-  if (now - lastPub >= TELEMETRY_PUBLISH_INTERVAL_MS) {
-    lastPub = now;
-
-#if REPLAY_USE_CSV_TIMESTAMPS
-    float realElapsedMin = (now - runStartMillis) / 60000.0f;
-    float simTargetMin   = runFirstCsvMin + (realElapsedMin * REPLAY_SPEED_MULTIPLIER);
-
-    while (hasNextRow && nextRow.time_min <= simTargetMin) {
-      currentRow = nextRow;
-      hasNextRow = readNextDataRow(nextRow);
-    }
-    unsigned long simTimeSec = (unsigned long)roundf(simTargetMin * 60.0f);
-#else
-    unsigned long simTimeSec = (unsigned long)roundf(currentRow.time_min * 60.0f);
-#endif
-
-    int   j1_raw      = mapFloatToAdc12(currentRow.treal, TEMP_MIN_C, TEMP_MAX_C);
-    int   j2_raw      = mapFloatToAdc12(currentRow.tc2,   TEMP_MIN_C, TEMP_MAX_C);
-    int   j3_raw      = mapFloatToAdc12(currentRow.tref,  TEMP_MIN_C, TEMP_MAX_C);
-    int   j4_raw      = j2_raw;
-    int   j5_raw      = mapFloatToAdc12(currentRow.press, PRESS_MIN_PSIG, PRESS_MAX_PSIG);
-    float flowRateLPM = max(0.0f, currentRow.power);
-
-    if (!manualOverride) {
-      moveServo(map(j1_raw, 0, 4095, 0, 180));
-    }
-
-    char payload[384];
-    snprintf(
-      payload, sizeof(payload),
-      "{\"run_id\":\"%s\",\"file\":\"%s\",\"time_sec\":%lu,\"csv_time_min\":%.3f,"
-      "\"j1_temp\":%d,\"j2_temp\":%d,\"j3_temp\":%d,\"j4_temp\":%d,\"j5_press\":%d,"
-      "\"j6_flow_lpm\":%.2f,\"treal_c\":%.3f,\"tref_c\":%.3f,\"tc2_c\":%.3f,"
-      "\"press_psig\":%.3f,\"power_w\":%.3f,\"stage\":%d,\"servo_deg\":%d}",
-      activeRunId.c_str(), RUNS[activeRunIndex].name, simTimeSec, currentRow.time_min,
-      j1_raw, j2_raw, j3_raw, j4_raw, j5_raw, flowRateLPM,
-      currentRow.treal, currentRow.tref, currentRow.tc2,
-      currentRow.press, currentRow.power, currentRow.stage, currentServoAngle
-    );
-
-    if (mqttClient.connected()) {
-      mqttClient.publish(TOPIC_TELEMETRY, payload);
-    }
-
-    printTelemetryRow(
-      simTimeSec, currentRow.time_min, currentRow.stage, currentServoAngle,
-      currentRow.treal, currentRow.tref, currentRow.tc2,
-      currentRow.press, flowRateLPM, currentRow.power
-    );
-
-#if !REPLAY_USE_CSV_TIMESTAMPS
-    if (hasNextRow) {
-      currentRow = nextRow;
-      hasNextRow = readNextDataRow(nextRow);
-    } else {
-      hasCurrentRow = false;
-    }
-    bool reachedEnd = !hasCurrentRow;
-#else
-    bool reachedEnd = !hasNextRow;
-#endif
-
-    if (reachedEnd) {
-      csvReader.close();
-      publishRunEvent("run_completed");
-      if (LOOP_CURRENT_RUN) {
-        startRun(activeRunIndex);
-      } else if (AUTO_ADVANCE_RUNS) {
-        startRun((activeRunIndex + 1) % NUM_RUNS);
-      } else {
-        runFinished = true;
-      }
+  if (brokerInfoReceived && WiFi.status() == WL_CONNECTED) {
+    if (mqtt.connected()) {
+      mqtt.loop();
+    } else if (millis() - lastMqttAttempt >= MQTT_RETRY_MS || lastMqttAttempt == 0) {
+      lastMqttAttempt = millis();
+      connectToBroker();
     }
   }
-#endif
-
-  delay(10);
 }
